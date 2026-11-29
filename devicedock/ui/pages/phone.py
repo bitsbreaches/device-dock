@@ -26,7 +26,8 @@ class OnMyIPhonePage(Page):
         self._changing = False
         self.scaffold = PageScaffold(
             "On My iPhone",
-            "Browse accessible files on a connected iPhone. iOS protects files that apps do not share.",
+            "All photos, videos, documents, music and shared app files on a connected iPhone, "
+            "with preview, export, import and delete. iOS protects files that apps do not share.",
             scroll=False,
             max_width=1500,
         )

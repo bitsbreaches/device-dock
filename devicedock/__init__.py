@@ -10,7 +10,7 @@ even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE
 GNU General Public License in LICENSE for details.
 """
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 COPYRIGHT_YEAR = "2026"
 COPYRIGHT_HOLDER = "Device Dock Contributors"

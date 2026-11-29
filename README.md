@@ -20,7 +20,7 @@ More screenshots: [overview](docs/screenshots/overview.png),
 | Area | What it does |
 |---|---|
 | **Overview** | Device status, backup counts, most recent backup, encryption mix |
-| **Devices** | Live discovery through usbmuxd, device identity, backup creation, and a phone browser with preview and file transfer |
+| **Devices** | Live discovery through usbmuxd, device identity, backup creation, and an “On My iPhone” browser organised by photos, videos, documents, music and applications, with single/multiple selection, preview, export, import and delete |
 | **Backups** | Discovery across configured folders, metadata from all four plists, encrypted/plain detection, password unlock, integrity verification, HTML inventory report, restore to the matching device |
 | **Explore Backups** | User-file catalog from the manifest: photos, videos, music, podcasts, books, documents and shared app data, with search, sorting, previews and export |
 | **Diagnostics** | Tool availability, environment facts, log tail, copyable report |
@@ -46,12 +46,12 @@ so it is expected to work wherever those are available.
 
 ### Ubuntu 24.04 / Debian (recommended)
 
-Download `device-dock_1.2.0_amd64.deb` and its `.sha256` from the
+Download `device-dock_1.2.1_amd64.deb` and its `.sha256` from the
 [releases page](https://github.com/bitsbreaches/device-dock/releases), then:
 
 ```bash
-sha256sum -c device-dock_1.2.0_amd64.deb.sha256
-sudo apt install ./device-dock_1.2.0_amd64.deb
+sha256sum -c device-dock_1.2.1_amd64.deb.sha256
+sudo apt install ./device-dock_1.2.1_amd64.deb
 device-dock            # or launch “Device Dock” from the application menu
 device-dock --version
 ```

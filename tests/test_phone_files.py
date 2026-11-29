@@ -195,12 +195,142 @@ def test_dcim_is_presented_as_photos() -> None:
     assert PhoneFilesBrowser._display_name(app) == "Chrome"
 
 
-def test_phone_filters_drop_the_redundant_photo_and_download_categories() -> None:
+def test_phone_categories_cover_photos_videos_documents_music_and_apps() -> None:
     from devicedock.ui.phone_files import PhoneFilesBrowser
 
-    assert "Photos" not in PhoneFilesBrowser.FILTERS
-    assert "Downloads" not in PhoneFilesBrowser.FILTERS
-    assert PhoneFilesBrowser.FILTERS.count("Documents") == 1
+    titles = [category.title for category in PhoneFilesBrowser.CATEGORIES]
+    assert titles == ["Photos", "Videos", "Documents", "Music", "Applications"]
+    assert titles.count("Photos") == 1
+    assert "Downloads" not in titles
+
+
+def test_user_file_bucket_keeps_books_and_podcasts_reachable() -> None:
+    assert media_files.user_file_bucket("Photo") == "photos"
+    assert media_files.user_file_bucket("Video") == "videos"
+    assert media_files.user_file_bucket("Document") == "documents"
+    assert media_files.user_file_bucket("Book") == "documents"
+    assert media_files.user_file_bucket("Music") == "music"
+    assert media_files.user_file_bucket("Podcast") == "music"
+    assert media_files.user_file_bucket("Folder") is None
+
+
+def _fake_mount(monkeypatch, root: Path, roots: dict[str | None, Path] | None = None) -> None:
+    class Mount:
+        def __init__(self, _udid, bundle_id=None):
+            self.bundle_id = bundle_id
+
+        def __enter__(self):
+            return (roots or {}).get(self.bundle_id, root)
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(media_files, "PhoneMount", Mount)
+
+
+def test_scan_user_files_flattens_every_supported_category(monkeypatch, tmp_path: Path) -> None:
+    camera_roll = tmp_path / "DCIM" / "100APPLE"
+    camera_roll.mkdir(parents=True)
+    (camera_roll / "IMG_1.JPG").write_bytes(b"photo")
+    (camera_roll / "IMG_2.HEIC").write_bytes(b"photo")
+    (tmp_path / "Documents").mkdir()
+    (tmp_path / "Documents" / "report.pdf").write_bytes(b"pdf")
+    (tmp_path / "Documents" / "notes.plist").write_bytes(b"internal")
+    (tmp_path / "Documents" / "archive.zip").write_bytes(b"unsupported")
+    (tmp_path / "Music").mkdir()
+    (tmp_path / "Music" / "song.mp3").write_bytes(b"audio")
+    (tmp_path / "Downloads").mkdir()
+    (tmp_path / "Downloads" / "clip.mp4").write_bytes(b"video")
+    (tmp_path / ".hidden").mkdir()
+    (tmp_path / ".hidden" / "secret.jpg").write_bytes(b"photo")
+
+    _fake_mount(monkeypatch, tmp_path)
+    entries = media_files.scan_user_files("phone")
+    exported = {(entry.name, entry.path, entry.kind) for entry in entries}
+    assert exported == {
+        ("IMG_1.JPG", "/DCIM/100APPLE/IMG_1.JPG", "Photo"),
+        ("IMG_2.HEIC", "/DCIM/100APPLE/IMG_2.HEIC", "Photo"),
+        ("report.pdf", "/Documents/report.pdf", "Document"),
+        ("song.mp3", "/Music/song.mp3", "Music"),
+        ("clip.mp4", "/Downloads/clip.mp4", "Video"),
+    }
+
+
+def test_scan_user_files_for_an_app_keeps_only_user_media_and_documents(monkeypatch,
+                                                                        tmp_path: Path) -> None:
+    app = tmp_path / "app"
+    (app / "podcast").mkdir(parents=True)
+    for name in ("readme.pdf", "photo.jpg", "song.mp3", "clip.mov", "book.epub"):
+        (app / name).write_bytes(b"user-file")
+    (app / "podcast" / "episode.mp3").write_bytes(b"audio")
+    (app / "settings.plist").write_bytes(b"internal")
+    (app / "archive.zip").write_bytes(b"unsupported")
+
+    _fake_mount(monkeypatch, tmp_path)
+    entries = media_files.scan_user_files("phone", "com.example.app")
+    kinds = {(entry.name, entry.kind) for entry in entries}
+    assert kinds == {
+        ("readme.pdf", "Document"),
+        ("photo.jpg", "Photo"),
+        ("song.mp3", "Music"),
+        ("clip.mov", "Video"),
+        ("book.epub", "Document"),
+        ("episode.mp3", "Music"),
+    }
+    assert {entry.bundle_id for entry in entries} == {"com.example.app"}
+
+
+def test_delete_items_removes_selected_files_and_refuses_folders(monkeypatch,
+                                                                tmp_path: Path) -> None:
+    (tmp_path / "DCIM").mkdir()
+    (tmp_path / "DCIM" / "IMG_1.JPG").write_bytes(b"photo")
+    (tmp_path / "DCIM" / "IMG_2.JPG").write_bytes(b"photo")
+
+    _fake_mount(monkeypatch, tmp_path)
+    first = PhoneFile("IMG_1.JPG", "/DCIM/IMG_1.JPG", False, 5, "Photo")
+    deleted = media_files.delete_items("phone", [first])
+    assert [entry.name for entry in deleted] == ["IMG_1.JPG"]
+    assert not (tmp_path / "DCIM" / "IMG_1.JPG").exists()
+    assert (tmp_path / "DCIM" / "IMG_2.JPG").exists()
+
+    with pytest.raises(ValueError, match="Only files can be deleted"):
+        media_files.delete_items("phone", [PhoneFile("DCIM", "/DCIM", True, kind="Folder")])
+    with pytest.raises(ValueError, match="Only files can be deleted"):
+        media_files.delete_items("phone", [PhoneFile("Chrome", "/", True, kind="Folder",
+                                                     bundle_id="com.google.chrome.ios",
+                                                     is_source=True)])
+    with pytest.raises(ValueError, match="escapes"):
+        media_files.delete_items("phone", [PhoneFile("x.jpg", "../../outside.jpg", False, 1)])
+
+
+def test_delete_items_rejects_a_file_that_changed_after_listing(monkeypatch,
+                                                                tmp_path: Path) -> None:
+    (tmp_path / "Documents").mkdir()
+    (tmp_path / "Documents" / "report.pdf").write_bytes(b"new-content")
+    _fake_mount(monkeypatch, tmp_path)
+    stale = PhoneFile("report.pdf", "/Documents/report.pdf", False, 3, "Document")
+    with pytest.raises(OSError, match="changed after it was listed"):
+        media_files.delete_items("phone", [stale])
+    assert (tmp_path / "Documents" / "report.pdf").exists()
+
+
+def test_export_opens_one_mount_per_source_when_the_selection_is_mixed(monkeypatch,
+                                                                       tmp_path: Path) -> None:
+    media = tmp_path / "media"
+    (media / "DCIM").mkdir(parents=True)
+    (media / "DCIM" / "IMG_1.JPG").write_bytes(b"photo")
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "report.pdf").write_bytes(b"pdf")
+
+    _fake_mount(monkeypatch, media, {None: media, "com.example.app": app})
+    destination = tmp_path / "export"
+    copied = media_files.pull_items("phone", [
+        PhoneFile("IMG_1.JPG", "/DCIM/IMG_1.JPG", False, 5, "Photo"),
+        PhoneFile("report.pdf", "/report.pdf", False, 3, "Document", "com.example.app"),
+    ], destination)
+    assert {path.name for path in copied} == {"IMG_1.JPG", "report.pdf"}
+    assert (destination / "report.pdf").read_bytes() == b"pdf"
 
 
 def test_phone_path_rejects_traversal(tmp_path: Path) -> None:

@@ -66,6 +66,14 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="1.2.1" date="2026-11-29">
+      <description>
+        <p>The “On My iPhone” browser is now organised into Photos, Videos, Documents,
+        Music and Applications, listing every matching file on the device. Every category
+        supports single and multiple selection, preview, export and delete, and apps expose
+        their shared storage with import where iOS permits it.</p>
+      </description>
+    </release>
     <release version="1.2.0" date="2026-11-27">
       <description>
         <p>Rename the application to Device Dock, with the package and command

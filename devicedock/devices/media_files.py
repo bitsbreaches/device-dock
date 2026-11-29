@@ -33,6 +33,12 @@ SUFFIX_KIND = {suffix: kind for kind, suffixes in (
     ("Photo", PHOTO), ("Video", VIDEO), ("Music", MUSIC | {".m4b"}),
     ("Document", DOCUMENT),
 ) for suffix in suffixes}
+#: Books are documents and podcasts are audio, so they stay reachable after the browser
+#: stopped offering them as separate categories.
+KIND_CATEGORY = {"Photo": "photos", "Video": "videos", "Document": "documents",
+                 "Book": "documents", "Music": "music", "Podcast": "music"}
+#: Kinds an app's shared Documents container may publish in the browser.
+APP_KINDS = {"Photo", "Video", "Music", "Document"}
 _APP_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]+$")
 # ifuse 1.x prints a CSV header before the app rows. Both are valid bundle-ID-shaped
 # tokens, so they must be skipped explicitly rather than treated as installed apps.
@@ -147,6 +153,24 @@ def _app_name(bundle_id: str, display_name: str = "") -> str:
 def display_folder_name(name: str) -> str:
     """User-facing label for an on-device folder (DCIM is presented as Photos)."""
     return FOLDER_DISPLAY_NAMES.get((name or "").casefold(), name)
+
+
+def user_file_bucket(kind: str) -> str | None:
+    """Which live-browser category a file kind belongs to (``None`` when unsupported)."""
+    return KIND_CATEGORY.get(kind)
+
+
+def _file_category(item: Path) -> str:
+    """Classify one phone file, keeping podcasts and books distinguishable."""
+    suffix = item.suffix.lower()
+    category = SUFFIX_KIND.get(suffix, "")
+    if not category:
+        return ""
+    if suffix in PODCAST and "podcast" in item.as_posix().casefold():
+        return "Podcast"
+    if suffix in BOOK:
+        return "Book"
+    return category
 
 
 @dataclass(frozen=True)
@@ -371,12 +395,7 @@ def list_files(udid: str, path: str, kind: str = "All",
                     if (item.is_symlink() or item.name.startswith(".")
                             or item.suffix.lower() in _SUPPORT_SUFFIXES):
                         continue
-                    suffix = item.suffix.lower()
-                    category = SUFFIX_KIND.get(suffix, "")
-                    if suffix in PODCAST and "podcast" in item.as_posix().casefold():
-                        category = "Podcast"
-                    elif suffix in BOOK:
-                        category = "Book"
+                    category = _file_category(item)
                     relative = item.relative_to(folder)
                     top = relative.parts[0] if len(relative.parts) > 1 else None
                     # A real Downloads folder stays reachable under Documents even when it
@@ -407,11 +426,7 @@ def list_files(udid: str, path: str, kind: str = "All",
             try:
                 is_dir = item.is_dir()
                 suffix = item.suffix.lower()
-                category = SUFFIX_KIND.get(suffix, "")
-                if suffix in PODCAST and "podcast" in item.as_posix().casefold():
-                    category = "Podcast"
-                elif suffix in BOOK:
-                    category = "Book"
+                category = _file_category(item)
                 if is_dir:
                     if item.name.startswith(".") or item.name.casefold() in _HIDDEN_PHONE_DIRS:
                         continue
@@ -441,6 +456,51 @@ def _mtime_text(timestamp: float) -> str:
         return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
     except (OverflowError, OSError, ValueError):
         return ""
+
+
+def scan_user_files(udid: str, bundle_id: str | None = None) -> list[PhoneFile]:
+    """List every supported user file below the accessible area, flattened.
+
+    One mount and one walk feeds the Photos, Videos, Documents and Music views, so the
+    browser can show all of a kind at once instead of making the user dig through the
+    on-device folder layout. Called with a ``bundle_id`` it lists that app's shared
+    Documents container and keeps only documents, photos, music and videos.
+    """
+    with PhoneMount(udid, bundle_id) as root:
+        entries: list[PhoneFile] = []
+        for parent, dirs, names in os.walk(root, followlinks=False):
+            dirs[:] = [
+                name for name in dirs
+                if not name.startswith(".")
+                and name.casefold() not in _HIDDEN_PHONE_DIRS
+                and not (Path(parent) / name).is_symlink()
+            ]
+            for name in names:
+                item = Path(parent) / name
+                try:
+                    if item.is_symlink() or name.startswith("."):
+                        continue
+                    suffix = item.suffix.lower()
+                    if suffix in _SUPPORT_SUFFIXES:
+                        continue
+                    category = _file_category(item)
+                    if not category:
+                        continue
+                    if bundle_id:
+                        # Books and podcasts are ordinary documents and audio files in an
+                        # app container; only unsupported types are dropped here.
+                        category = {"Book": "Document", "Podcast": "Music"}.get(
+                            category, category)
+                        if category not in APP_KINDS:
+                            continue
+                    stat = item.stat()
+                except OSError:
+                    continue
+                entries.append(PhoneFile(
+                    item.name, "/" + item.relative_to(root).as_posix(), False,
+                    stat.st_size, category, bundle_id, False, _mtime_text(stat.st_mtime),
+                ))
+    return sorted(entries, key=lambda entry: (entry.name.casefold(), entry.path.casefold()))
 
 
 def copy_file_for_preview(udid: str, path: str, destination: Path,
@@ -478,7 +538,11 @@ def copy_file_for_preview(udid: str, path: str, destination: Path,
 
 def pull_items(udid: str, items: list[PhoneFile], destination: Path,
                bundle_id: str | None = None, job=None) -> list[Path]:
-    """Copy selected files and folders, preserving folder structure without overwriting."""
+    """Copy selected files and folders, preserving folder structure without overwriting.
+
+    Items may come from the media area and from several shared apps at once; each mount
+    group is opened once, so exporting a mixed Documents selection keeps working.
+    """
     selected = items
     if not selected:
         raise ValueError("Select one or more files or folders to copy to this computer.")
@@ -489,68 +553,114 @@ def pull_items(udid: str, items: list[PhoneFile], destination: Path,
     if invalid:
         raise ValueError("The selection includes unsupported file types: " + ", ".join(invalid[:5]))
     destination.mkdir(parents=True, exist_ok=True)
+    groups: dict[str | None, list[PhoneFile]] = {}
+    for file in selected:
+        groups.setdefault(file.bundle_id or bundle_id, []).append(file)
     copied: list[Path] = []
     used: set[str] = set()
     completed_bytes = 0
-    with PhoneMount(udid, bundle_id) as root:
-        pending: list[tuple[Path, Path, str]] = []
-        for file in selected:
-            if job is not None:
-                job.check_cancelled()
-            source = _path(root, file.path)
-            if file.is_dir:
-                for parent, dirs, names in os.walk(source, followlinks=False):
-                    dirs[:] = [name for name in dirs if not (Path(parent) / name).is_symlink()]
-                    for name in names:
-                        origin = Path(parent) / name
-                        suffix = origin.suffix.lower()
-                        if (origin.is_symlink() or suffix not in SUFFIX_KIND
-                                and (not bundle_id or suffix in _SUPPORT_SUFFIXES)):
-                            continue
-                        relative = origin.relative_to(source)
-                        pending.append((origin, Path(file.name) / relative, name))
-            else:
+    total_bytes = 0
+    for group_bundle, group in groups.items():
+        with PhoneMount(udid, group_bundle) as root:
+            pending: list[tuple[Path, Path, str]] = []
+            for file in group:
+                if job is not None:
+                    job.check_cancelled()
+                source = _path(root, file.path)
+                if file.is_dir:
+                    for parent, dirs, names in os.walk(source, followlinks=False):
+                        dirs[:] = [name for name in dirs
+                                   if not (Path(parent) / name).is_symlink()]
+                        for name in names:
+                            origin = Path(parent) / name
+                            suffix = origin.suffix.lower()
+                            if (origin.is_symlink() or suffix not in SUFFIX_KIND
+                                    and (not group_bundle or suffix in _SUPPORT_SUFFIXES)):
+                                continue
+                            relative = origin.relative_to(source)
+                            pending.append((origin, Path(file.name) / relative, name))
+                else:
+                    actual_size = source.stat().st_size
+                    if actual_size != file.size:
+                        raise OSError(f"{file.name} changed after it was listed. Refresh and try again.")
+                    pending.append((source, Path(file.name), file.name))
+            if not pending:
+                raise ValueError("The selection contains no supported files to copy.")
+            total_bytes += sum(source.stat().st_size for source, _relative, _name in pending)
+            for source, relative, display_name in pending:
                 actual_size = source.stat().st_size
-                if actual_size != file.size:
-                    raise OSError(f"{file.name} changed after it was listed. Refresh and try again.")
-                pending.append((source, Path(file.name), file.name))
-        if not pending:
-            raise ValueError("The selection contains no supported files to copy.")
-        total_bytes = sum(source.stat().st_size for source, _relative, _name in pending)
-        for index, (source, relative, display_name) in enumerate(pending, start=1):
-            actual_size = source.stat().st_size
-            target = destination / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target = unique_destination(target, used)
-            temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
-            current_bytes = 0
-            try:
-                temporary.parent.mkdir(parents=True, exist_ok=True)
-                with source.open("rb") as input_file, temporary.open("xb") as output_file:
-                    while chunk := input_file.read(1024 * 1024):
-                        if job is not None:
-                            job.check_cancelled()
-                        output_file.write(chunk)
-                        current_bytes += len(chunk)
-                        if job is not None:
-                            fraction = ((completed_bytes + current_bytes) / total_bytes
-                                        if total_bytes else index / len(pending))
-                            job.progress(fraction, f"Copying {display_name} ({current_bytes:,}/{actual_size:,} bytes)")
-                    output_file.flush()
-                    os.fsync(output_file.fileno())
-                if current_bytes != actual_size:
-                    raise OSError(f"Incomplete copy of {display_name} from the phone.")
-                shutil.copystat(source, temporary, follow_symlinks=False)
-                temporary.replace(target)
-            except Exception:
-                temporary.unlink(missing_ok=True)
-                raise
-            copied.append(target)
-            used.add(target.as_posix().casefold())
-            completed_bytes += current_bytes
+                target = destination / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target = unique_destination(target, used)
+                temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
+                current_bytes = 0
+                try:
+                    temporary.parent.mkdir(parents=True, exist_ok=True)
+                    with source.open("rb") as input_file, temporary.open("xb") as output_file:
+                        while chunk := input_file.read(1024 * 1024):
+                            if job is not None:
+                                job.check_cancelled()
+                            output_file.write(chunk)
+                            current_bytes += len(chunk)
+                            if job is not None:
+                                fraction = ((completed_bytes + current_bytes) / total_bytes
+                                            if total_bytes else 0.0)
+                                job.progress(fraction, f"Copying {display_name} ({current_bytes:,}/{actual_size:,} bytes)")
+                        output_file.flush()
+                        os.fsync(output_file.fileno())
+                    if current_bytes != actual_size:
+                        raise OSError(f"Incomplete copy of {display_name} from the phone.")
+                    shutil.copystat(source, temporary, follow_symlinks=False)
+                    temporary.replace(target)
+                except Exception:
+                    temporary.unlink(missing_ok=True)
+                    raise
+                copied.append(target)
+                used.add(target.as_posix().casefold())
+                completed_bytes += current_bytes
     if job is not None:
         job.progress(1.0, f"Copied {len(copied):,} file(s)")
     return copied
+
+
+def delete_items(udid: str, items: list[PhoneFile], bundle_id: str | None = None,
+                 job=None) -> list[PhoneFile]:
+    """Permanently remove selected files from the phone.
+
+    Only regular files are deleted: folders are refused so a single click on an app or a
+    media folder can never erase a whole container. Items may come from the media area and
+    from several shared apps; each mount group is opened once.
+    """
+    if not items:
+        raise ValueError("Select one or more files to delete.")
+    refused = [item.name for item in items if item.is_dir or item.is_source]
+    if refused:
+        raise ValueError("Only files can be deleted here. Open the folder or app first: "
+                         + ", ".join(refused[:5]))
+    groups: dict[str | None, list[PhoneFile]] = {}
+    for item in items:
+        groups.setdefault(item.bundle_id or bundle_id, []).append(item)
+    deleted: list[PhoneFile] = []
+    completed = 0
+    for group_bundle, group in groups.items():
+        with PhoneMount(udid, group_bundle) as root:
+            for item in group:
+                if job is not None:
+                    job.check_cancelled()
+                source = _path(root, item.path)
+                if source.is_symlink() or not source.is_file():
+                    raise FileNotFoundError(
+                        f"{item.name} is no longer on the phone. Refresh and try again.")
+                if item.size and source.stat().st_size != item.size:
+                    raise OSError(
+                        f"{item.name} changed after it was listed. Refresh and try again.")
+                source.unlink()
+                deleted.append(item)
+                completed += 1
+                if job is not None:
+                    job.progress(completed / len(items),
+                                 f"Deleted {completed:,} of {len(items):,} file(s)")
+    return deleted
 
 
 def push_files(udid: str, files: list[Path], remote_folder: str,
